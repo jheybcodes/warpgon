@@ -7,5 +7,6 @@ edition = "2024"
 macroquad = { version = "0.4.16", features = ["audio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rhai = "1" # the scripting language
 # not used directly: this lets macroquad open these image types besides PNG
 image = { version = "0.24", default-features = false, features = ["jpeg", "bmp"] }

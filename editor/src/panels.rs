@@ -1,15 +1,34 @@
-// The menus, toolbar, hierarchy, asset browser, console and pop-up windows.
+// The menus, toolbar, hierarchy, console and pop-up windows.
 use crate::app::{App, Next, Tab};
-use crate::project::{FileKind, valid_name};
-use crate::theme;
+use crate::project::{FileKind, join, split, valid_name};
+use crate::theme::{self, icon};
 use crate::viewport::Tool;
-use egui_macroquad::egui::{self, Align, Align2, Color32, DragValue, Frame, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, Sense, Ui};
+use crate::warp;
+use egui_macroquad::egui::{self, Align, Color32, DragValue, Frame, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, Ui};
+use warpgon::scene::Object;
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 
+// what an object looks like in the hierarchy, from its most telling component
+fn object_icon(object: &Object) -> &'static str {
+    if object.controls.is_some() || object.script.as_ref().is_some_and(|script| script.player) {
+        icon::GAME_CONTROLLER
+    } else if object.trigger.is_some() {
+        icon::LIGHTNING
+    } else if object.sprite.is_some() {
+        icon::IMAGE
+    } else if object.script.is_some() {
+        icon::FILE_CODE
+    } else if !object.sounds.is_empty() {
+        icon::SPEAKER_HIGH
+    } else {
+        icon::CUBE
+    }
+}
+
 impl App {
     pub fn panels(&mut self, ctx: &egui::Context) {
-        let popup = self.asking.is_some() || self.naming.is_some();
+        let popup = self.asking.is_some() || self.naming.is_some() || self.new_script.is_some() || self.deleting.is_some() || self.naming_folder.is_some();
         if !popup {
             self.shortcuts(ctx);
         }
@@ -26,7 +45,7 @@ impl App {
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu(ui));
         egui::TopBottomPanel::top("toolbar").exact_height(34.0).show(ctx, |ui| self.toolbar(ui));
         egui::TopBottomPanel::bottom("status").exact_height(22.0).show(ctx, |ui| self.status(ui));
-        egui::TopBottomPanel::bottom("files").resizable(true).default_height(170.0).height_range(80.0..=400.0).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("files").resizable(true).default_height(215.0).height_range(80.0..=450.0).show(ctx, |ui| {
             self.bottom(ui);
         });
         egui::SidePanel::left("hierarchy").default_width(200.0).width_range(140.0..=400.0).show(ctx, |ui| {
@@ -34,7 +53,8 @@ impl App {
         });
         egui::SidePanel::right("inspector").default_width(270.0).width_range(250.0..=450.0).show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("INSPECTOR").small().color(theme::DIM));
+            warp::title(ui, icon::SLIDERS_HORIZONTAL, "Inspector");
+            ui.separator();
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_enabled_ui(editing, |ui| self.inspector(ui));
             });
@@ -114,6 +134,8 @@ impl App {
         let chosen = self.selected.is_some() && editing;
 
         egui::menu::bar(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::hover());
+            warp::logo(ui.painter(), rect.center(), 8.0);
             ui.menu_button("File", |ui| {
                 ui.set_min_width(210.0);
                 if item(ui, "New scene", "Ctrl+N", true) {
@@ -129,8 +151,14 @@ impl App {
                 if item(ui, "Open project folder...", "", true) {
                     self.choose_project();
                 }
-                if item(ui, "Import images and sounds...", "", true) {
+                if item(ui, "Import files...", "", true) {
                     self.choose_import();
+                }
+                if item(ui, "Import a folder...", "", true) {
+                    self.choose_import_folder();
+                }
+                if item(ui, "New script...", "", editing) {
+                    self.new_script = Some(("script".into(), None));
                 }
                 ui.separator();
                 if item(ui, "Quit", "", true) {
@@ -203,11 +231,15 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
-            for (tool, name, key) in [(Tool::Hand, "Hand", "Q"), (Tool::Move, "Move", "W"), (Tool::Scale, "Scale", "R")] {
+            for (tool, name, key) in [
+                (Tool::Hand, format!("{}  Hand", icon::HAND), "Q"),
+                (Tool::Move, format!("{}  Move", icon::ARROWS_OUT_CARDINAL), "W"),
+                (Tool::Scale, format!("{}  Scale", icon::BOUNDING_BOX), "R"),
+            ] {
                 ui.selectable_value(&mut self.tool, tool, name).on_hover_text(format!("Shortcut: {key}"));
             }
             ui.separator();
-            ui.toggle_value(&mut self.snap, "Snap").on_hover_text("Snap to the grid while dragging");
+            ui.toggle_value(&mut self.snap, format!("{}  Snap", icon::MAGNET)).on_hover_text("Snap to the grid while dragging");
             ui.add(DragValue::new(&mut self.grid).range(1.0..=512.0).suffix(" px")).on_hover_text("Grid size");
         });
 
@@ -218,15 +250,15 @@ impl App {
             match self.playing.as_ref().map(|playing| playing.paused) {
                 None => {
                     ui.add_space(37.0);
-                    if ui.add(egui::Button::new(RichText::new("▶ Play").color(Color32::WHITE)).min_size(size).fill(theme::ACCENT)).on_hover_text("Ctrl+P").clicked() {
+                    if ui.add(egui::Button::new(RichText::new(format!("{}  Play", icon::PLAY)).color(Color32::WHITE)).min_size(size).fill(theme::ACCENT)).on_hover_text("Ctrl+P").clicked() {
                         self.play();
                     }
                 }
                 Some(paused) => {
-                    if ui.add(egui::Button::new("⏹ Stop").min_size(size)).on_hover_text("Esc").clicked() {
+                    if ui.add(egui::Button::new(format!("{}  Stop", icon::STOP)).min_size(size)).on_hover_text("Esc").clicked() {
                         self.stop();
                     }
-                    let name = if paused { "▶ Resume" } else { "⏸ Pause" };
+                    let name = if paused { format!("{}  Resume", icon::PLAY) } else { format!("{}  Pause", icon::PAUSE) };
                     if ui.add(egui::Button::new(name).min_size(size)).clicked() {
                         if let Some(playing) = &mut self.playing {
                             playing.paused = !paused;
@@ -240,7 +272,7 @@ impl App {
     fn status(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             if self.playing.is_some() {
-                ui.label(RichText::new("Playing. Press Esc to stop").small().color(theme::ACCENT));
+                ui.label(RichText::new("Playing. Press Esc to stop").small().color(theme::GLOW));
                 return;
             }
             if let Some((error, text)) = self.log.last() {
@@ -262,9 +294,9 @@ impl App {
     fn hierarchy(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("HIERARCHY").small().color(theme::DIM));
+            warp::title(ui, icon::TREE_STRUCTURE, "Hierarchy");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("+ Add", |ui| self.add_menu(ui));
+                ui.menu_button(format!("{}  Add", icon::PLUS), |ui| self.add_menu(ui));
             });
         });
         ui.separator();
@@ -287,11 +319,14 @@ impl App {
                 }
 
                 let object = &self.scene.objects[i];
-                let color = if object.visible { ui.visuals().text_color() } else { theme::DIM };
-                let label = egui::SelectableLabel::new(self.selected == Some(i), RichText::new(&object.name).color(color));
-                let response = ui.add_sized([ui.available_width(), 20.0], |ui: &mut Ui| {
-                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| ui.add(label)).inner
+                let text = format!("{}  {}", object_icon(object), object.name);
+                let response = ui.scope(|ui| {
+                    if !object.visible {
+                        ui.visuals_mut().override_text_color = Some(theme::DIM);
+                    }
+                    theme::list_row(ui, self.selected == Some(i), &text)
                 });
+                let response = response.inner;
                 if response.clicked() || response.secondary_clicked() {
                     self.selected = Some(i);
                 }
@@ -339,14 +374,10 @@ impl App {
     fn bottom(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Assets, "Assets");
-            ui.selectable_value(&mut self.tab, Tab::Console, "Console");
+            ui.selectable_value(&mut self.tab, Tab::Assets, format!("{}  Content", icon::FOLDERS));
+            ui.selectable_value(&mut self.tab, Tab::Console, format!("{}  Console", icon::TERMINAL_WINDOW));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match self.tab {
-                Tab::Assets => {
-                    if ui.button("Import...").clicked() {
-                        self.choose_import();
-                    }
-                }
+                Tab::Assets => self.browser_tools(ui),
                 Tab::Console => {
                     if ui.button("Clear").clicked() {
                         self.log.clear();
@@ -356,85 +387,15 @@ impl App {
         });
         ui.separator();
         match self.tab {
-            Tab::Assets => self.asset_browser(ui),
+            Tab::Assets => self.browser(ui),
             Tab::Console => {
                 ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                     for (error, text) in &self.log {
-                        ui.label(RichText::new(text).color(if *error { theme::ERROR } else { theme::DIM }));
+                        let (picture, color) = if *error { (icon::WARNING_CIRCLE, theme::ERROR) } else { (icon::INFO, theme::DIM) };
+                        ui.label(RichText::new(format!("{picture}  {text}")).color(color));
                     }
                 });
             }
-        }
-    }
-
-    fn asset_browser(&mut self, ui: &mut Ui) {
-        let files = self.project.files.clone();
-        if files.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("No files yet. Drop images and sounds into the window, or press Import").color(theme::DIM));
-            });
-            return;
-        }
-        let mut open = None;
-        let editing = self.playing.is_none();
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for file in &files {
-                    let sense = if file.kind == FileKind::Scene { Sense::click() } else { Sense::click_and_drag() };
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 92.0), sense);
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let picture = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 6.0), egui::vec2(64.0, 60.0));
-                    ui.painter().rect_filled(rect, 4.0, if response.hovered() { Color32::from_rgb(56, 58, 65) } else { theme::DARK });
-                    if let Some((texture, _)) = self.thumbnails.get(&file.name) {
-                        let size = texture.size_vec2();
-                        let fit = size * (picture.width() / size.x).min(picture.height() / size.y);
-                        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                        ui.painter().image(texture.id(), egui::Rect::from_center_size(picture.center(), fit), whole, Color32::WHITE);
-                    } else {
-                        let icon = match file.kind {
-                            FileKind::Scene => "🎬",
-                            FileKind::Sound => "🔊",
-                            FileKind::Image => "✖",
-                        };
-                        ui.painter().text(picture.center(), Align2::CENTER_CENTER, icon, egui::FontId::proportional(28.0), theme::DIM);
-                    }
-                    let name = egui::WidgetText::from(RichText::new(&file.name).small());
-                    let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate), rect.width() - 8.0, egui::TextStyle::Small);
-                    let corner = egui::pos2(rect.center().x - name.size().x / 2.0, rect.max.y - 19.0);
-                    ui.painter().galley(corner, name, ui.visuals().text_color());
-
-                    let hint = match file.kind {
-                        FileKind::Scene => "Double-click to open",
-                        FileKind::Sound => "Click to listen, drag into the scene to use",
-                        FileKind::Image => "Drag into the scene to use",
-                    };
-                    let response = response.on_hover_text(format!("{}\n{hint}", file.name));
-                    if file.kind == FileKind::Scene {
-                        if response.double_clicked() {
-                            open = Some(file.name.clone());
-                        }
-                        continue;
-                    }
-                    if response.clicked() && file.kind == FileKind::Sound {
-                        self.audio.stop(&file.name);
-                        self.audio.play(&file.name, 1.0);
-                    }
-                    if editing {
-                        response.dnd_set_drag_payload(file.name.clone());
-                        if response.dragged() {
-                            if let Some(mouse) = ui.input(|input| input.pointer.latest_pos()) {
-                                let layer = egui::LayerId::new(egui::Order::Tooltip, response.id);
-                                ui.ctx().layer_painter(layer).text(mouse + egui::vec2(14.0, 6.0), Align2::LEFT_TOP, &file.name, egui::FontId::proportional(13.0), Color32::WHITE);
-                            }
-                        }
-                    }
-                }
-            });
-        });
-        if let Some(name) = open {
-            self.request(Next::OpenScene(name));
         }
     }
 
@@ -461,6 +422,94 @@ impl App {
             });
         }
 
+        if let Some(file) = self.deleting.clone() {
+            egui::Modal::new(egui::Id::new("delete")).show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.heading(format!("Delete {}?", file.name));
+                match self.users(&file) {
+                    0 => {}
+                    1 => _ = ui.label("1 object in this scene uses it."),
+                    count => _ = ui.label(format!("{count} objects in this scene use it.")),
+                }
+                ui.label("This deletes the file for good. Undo can't bring it back.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Delete").color(theme::ERROR)).clicked() {
+                        self.deleting = None;
+                        self.delete_file(&file);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                        self.deleting = None;
+                    }
+                });
+            });
+        }
+
+        if let Some((mut name, object)) = self.new_script.take() {
+            let mut keep = true;
+            egui::Modal::new(egui::Id::new("new script")).show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.heading("New script");
+                let edit = ui.text_edit_singleline(&mut name);
+                let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                let taken = self.project.find(&format!("{name}.rhai"), FileKind::Script).is_some();
+                let valid = valid_name(&name) && !taken;
+                if taken {
+                    ui.label(RichText::new("There is already a script with this name").small().color(theme::ERROR));
+                } else if !valid {
+                    ui.label(RichText::new("Use letters, numbers, spaces, - and _").small().color(theme::DIM));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let create = ui.add_enabled(valid, egui::Button::new("Create")).clicked();
+                    if create || (enter && valid) {
+                        self.create_script(&name, object);
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                        keep = false;
+                    }
+                });
+            });
+            if keep {
+                self.new_script = Some((name, object));
+            }
+        }
+
+        if let Some((mut name, old)) = self.naming_folder.take() {
+            let mut keep = true;
+            egui::Modal::new(egui::Id::new("folder")).show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.heading(if old.is_some() { "Rename folder" } else { "New folder" });
+                let edit = ui.text_edit_singleline(&mut name);
+                let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                let new = join(old.as_ref().map_or(self.folder.as_str(), |old| split(old).0), &name).to_lowercase();
+                // changing only capital letters is fine
+                let same = old.as_ref().is_some_and(|old| old.to_lowercase() == new);
+                let taken = !same && self.project.folders.iter().any(|folder| folder.to_lowercase() == new);
+                let valid = valid_name(&name) && !taken;
+                if taken {
+                    ui.label(RichText::new("There is already a folder with this name").small().color(theme::ERROR));
+                } else if !valid {
+                    ui.label(RichText::new("Use letters, numbers, spaces, - and _").small().color(theme::DIM));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let done = ui.add_enabled(valid, egui::Button::new(if old.is_some() { "Rename" } else { "Create" })).clicked();
+                    if done || (enter && valid) {
+                        self.name_folder(&name, old.clone());
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                        keep = false;
+                    }
+                });
+            });
+            if keep {
+                self.naming_folder = Some((name, old));
+            }
+        }
+
         if let Some((mut name, then)) = self.naming.take() {
             let mut keep = true;
             egui::Modal::new(egui::Id::new("naming")).show(ctx, |ui| {
@@ -469,7 +518,7 @@ impl App {
                 let edit = ui.text_edit_singleline(&mut name);
                 let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                 let valid = valid_name(&name);
-                let replaces = self.project.has_scene(&name) && self.scene_name.as_ref() != Some(&name);
+                let replaces = self.project.find(&name, FileKind::Scene).is_some() && self.scene_name.as_ref() != Some(&name);
                 if !valid {
                     ui.label(RichText::new("Use letters, numbers, spaces, - and _").small().color(theme::DIM));
                 } else if replaces {

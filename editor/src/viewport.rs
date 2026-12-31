@@ -1,11 +1,12 @@
 // The middle of the window: looking around the scene, and selecting, moving and resizing objects.
 use crate::app::App;
+use crate::project::{File, FileKind};
 use crate::theme;
 use egui_macroquad::egui::{self, Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Sense, Stroke, StrokeKind};
 use macroquad::prelude::*;
 use warpgon::camera::Camera;
 use warpgon::graphics;
-use warpgon::scene::Object;
+use warpgon::scene::{Object, Script};
 
 const ARROW: f32 = 64.0; // length of the move arrows on screen
 const GRAB: f32 = 9.0; // how close to a handle the mouse has to be
@@ -126,11 +127,18 @@ impl App {
         self.look_around(ui, &response);
         self.edit(ui, &response);
 
-        if let Some(name) = response.dnd_release_payload::<String>() {
+        if let Some(file) = response.dnd_release_payload::<File>().filter(|file| file.kind != FileKind::Scene) {
             if let Some(point) = ui.input(|input| input.pointer.latest_pos()) {
                 let point = self.to_scene(point);
                 let (x, y) = (self.snapped(point.x), self.snapped(point.y));
-                self.add_asset(&name, x, y);
+                match self.topmost(point).filter(|_| file.kind == FileKind::Script) {
+                    // a script goes on the object it's dropped on
+                    Some(i) => {
+                        self.scene.objects[i].script = Some(Script { file: file.name.clone(), ..Default::default() });
+                        self.selected = Some(i);
+                    }
+                    None => self.add_asset(&file.name, x, y),
+                }
             }
         }
         self.paint(&painter);
@@ -280,7 +288,7 @@ impl App {
 
         let Some(i) = self.selected else { return };
         let rect = self.on_screen(&self.scene.objects[i]);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, theme::ACCENT), StrokeKind::Outside);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, theme::GLOW), StrokeKind::Outside);
         match self.tool {
             Tool::Hand => {}
             Tool::Move => {
@@ -298,7 +306,7 @@ impl App {
                 for (x, y) in HANDLES {
                     let square = egui::Rect::from_center_size(handle(rect, x, y), egui::Vec2::splat(8.0));
                     painter.rect_filled(square, 1.0, Color32::WHITE);
-                    painter.rect_stroke(square, 1.0, Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Outside);
+                    painter.rect_stroke(square, 1.0, Stroke::new(1.0_f32, theme::GLOW), StrokeKind::Outside);
                 }
             }
         }

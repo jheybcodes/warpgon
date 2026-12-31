@@ -39,6 +39,15 @@ impl Audio {
         }
     }
 
+    pub fn remove(&mut self, name: &str) {
+        self.stop(name);
+        self.sounds.remove(name);
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.sounds.contains_key(name)
+    }
+
     pub fn stop_all(&self) {
         for sound in self.sounds.values() {
             stop_sound(sound);

@@ -1,10 +1,13 @@
 // The warpgon editor. Start it with: cargo run
 mod app;
+mod browser;
+mod drops;
 mod inspector;
 mod panels;
 mod project;
 mod theme;
 mod viewport;
+mod warp;
 
 use macroquad::miniquad::conf::Icon;
 use macroquad::prelude::*;
@@ -55,6 +58,7 @@ fn maximize() {}
 
 #[macroquad::main(window)]
 async fn main() {
+    rand::srand(miniquad::date::now() as u64); // or random numbers would be the same every time
     prevent_quit(); // so we can ask about unsaved changes first
     maximize();
     engine::run(app::App::new("project".into())).await;

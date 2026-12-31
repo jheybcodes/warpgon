@@ -1,6 +1,7 @@
 // A scene is a list of objects. What an object does depends only on which
 // components it has, so the engine doesn't know about any particular game.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +53,7 @@ pub struct Object {
     pub controls: Option<Controls>,
     pub trigger: Option<Trigger>,
     pub sounds: Vec<SoundEffect>,
+    pub script: Option<Script>,
     pub camera: bool, // the camera follows this object
 }
 
@@ -70,6 +72,7 @@ impl Default for Object {
             controls: None,
             trigger: None,
             sounds: Vec::new(),
+            script: None,
             camera: false,
         }
     }
@@ -174,5 +177,29 @@ pub struct SoundEffect {
 impl Default for SoundEffect {
     fn default() -> Self {
         Self { file: String::new(), when: When::Start, volume: 1.0, repeat: false }
+    }
+}
+
+// a script file, with this object's own values for the variables at the top of it
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Script {
+    pub file: String,
+    pub values: BTreeMap<String, Value>, // only the ones that were changed
+    pub player: bool, // sets off triggers, like an object with Controls does
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Value {
+    Switch(bool),
+    Whole(i64),
+    Number(f64),
+    Text(String),
+}
+
+impl Value {
+    pub fn same_type(&self, other: &Value) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }

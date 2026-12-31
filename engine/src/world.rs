@@ -37,10 +37,14 @@ impl World{
         }
     }
 
-    // moves every entity that isn't solid, then pushes it out of the solid ones
+    // moves every entity, then pushes the ones that aren't solid out of the solid ones
     pub fn update(&mut self, dt:f32){
         for entity in &mut self.entities{
-            if entity.solid || !entity.alive{
+            if !entity.alive{
+                continue;
+            }
+            if entity.solid{
+                entity.update(dt); // no gravity: it stays still unless something gives it a speed
                 continue;
             }
             entity.on_ground = false; // push_out sets it again if we land

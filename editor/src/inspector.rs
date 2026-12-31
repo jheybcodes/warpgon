@@ -1,9 +1,9 @@
 // The right panel: everything about the selected object, or the scene if nothing is selected.
 use crate::app::App;
 use crate::project::FileKind;
-use crate::theme;
+use crate::theme::{self, icon};
 use egui_macroquad::egui::{self, CollapsingHeader, ComboBox, DragValue, RichText, Ui};
-use warpgon::scene::{Body, BodyKind, Controls, SoundEffect, Sprite, Style, Trigger, When};
+use warpgon::scene::{Body, BodyKind, Controls, Script, SoundEffect, Sprite, Style, Trigger, Value, When};
 
 const LABEL: f32 = 92.0;
 
@@ -29,18 +29,49 @@ fn choose_file(ui: &mut Ui, id: &str, value: &mut String, files: &[String]) {
     });
 }
 
+// a part of the Inspector that folds open and closed, with a bar as its title
+fn section(ui: &mut Ui, picture: &str, title: &str, contents: impl FnOnce(&mut Ui)) -> egui::Rect {
+    ui.add_space(2.0);
+    let bar = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 22.0));
+    ui.painter().rect_filled(bar, 3.0, theme::HEADER);
+    let title = RichText::new(format!("{picture}  {title}")).strong();
+    ui.spacing_mut().interact_size.y = bar.height();
+    CollapsingHeader::new(title).id_salt(picture).default_open(true).show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 20.0;
+        contents(ui);
+    });
+    ui.spacing_mut().interact_size.y = 20.0;
+    bar
+}
+
 // a section with a remove button. Gives false once it's removed
-fn component(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) -> bool {
-    ui.separator();
-    let top = ui.cursor().top();
-    let right = ui.max_rect().right();
-    CollapsingHeader::new(RichText::new(title).strong()).id_salt(title).default_open(true).show(ui, contents);
+fn component(ui: &mut Ui, picture: &str, title: &str, contents: impl FnOnce(&mut Ui)) -> bool {
+    let bar = section(ui, picture, title, contents);
     // drawn by hand, because adding a normal button here would move everything below it
-    let button = egui::Rect::from_min_size(egui::pos2(right - 20.0, top), egui::vec2(20.0, 20.0));
+    let button = egui::Rect::from_min_max(egui::pos2(bar.right() - 22.0, bar.top()), bar.max);
     let response = ui.interact(button, ui.id().with(("remove", title)), egui::Sense::click()).on_hover_text("Remove");
     let color = if response.hovered() { egui::Color32::WHITE } else { theme::DIM };
-    ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, "✖", egui::FontId::proportional(11.0), color);
+    ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, icon::X, egui::FontId::proportional(11.0), color);
     !response.clicked()
+}
+
+// one variable from the top of a script. Only values that differ from the script's own are kept
+fn script_setting(ui: &mut Ui, script: &mut Script, name: &str, default: &Value) {
+    let mut value = script.values.get(name).filter(|value| value.same_type(default)).unwrap_or(default).clone();
+    let before = value.clone();
+    ui.push_id(name, |ui| {
+        row(ui, name, |ui| match &mut value {
+            Value::Switch(on) => ui.checkbox(on, ""),
+            Value::Whole(number) => ui.add(DragValue::new(number).speed(0.2)),
+            Value::Number(number) => ui.add(DragValue::new(number).max_decimals(3)),
+            Value::Text(text) => ui.add(egui::TextEdit::singleline(text).desired_width(130.0)),
+        })
+    });
+    if value == *default {
+        script.values.remove(name);
+    } else if value != before {
+        script.values.insert(name.to_string(), value);
+    }
 }
 
 impl App {
@@ -76,14 +107,15 @@ impl App {
         let scenes = self.project.names(FileKind::Scene);
         let mut size_to_image = None;
         let mut listen = None;
+        let mut edit_script = None;
+        let scripts = self.project.names(FileKind::Script);
         let object = &mut self.scene.objects[i];
 
         ui.horizontal(|ui| {
             ui.checkbox(&mut object.visible, "").on_hover_text("Visible");
             ui.add(egui::TextEdit::singleline(&mut object.name).desired_width(f32::INFINITY));
         });
-        ui.separator();
-        CollapsingHeader::new(RichText::new("Transform").strong()).default_open(true).show(ui, |ui| {
+        section(ui, icon::ARROWS_OUT_CARDINAL, "Transform", |ui| {
             row(ui, "Position", |ui| {
                 ui.add(DragValue::new(&mut object.x).prefix("X  ").max_decimals(1));
                 ui.add(DragValue::new(&mut object.y).prefix("Y  ").max_decimals(1));
@@ -95,7 +127,7 @@ impl App {
         });
 
         if let Some(sprite) = &mut object.sprite {
-            let keep = component(ui, "Sprite", |ui| {
+            let keep = component(ui, icon::IMAGE, "Sprite", |ui| {
                 row(ui, "Image", |ui| choose_file(ui, "image", &mut sprite.image, &images));
                 row(ui, "Flip", |ui| ui.checkbox(&mut sprite.flip, ""));
                 row(ui, "Face movement", |ui| ui.checkbox(&mut sprite.face_movement, "").on_hover_text("Turn around when walking left"));
@@ -118,7 +150,7 @@ impl App {
         }
 
         if let Some(color) = &mut object.color {
-            let keep = component(ui, "Color", |ui| {
+            let keep = component(ui, icon::PALETTE, "Color", |ui| {
                 row(ui, "Fill", |ui| ui.color_edit_button_srgba_unmultiplied(color));
             });
             if !keep {
@@ -128,7 +160,7 @@ impl App {
 
         if let Some(body) = &mut object.body {
             let controlled = object.controls.is_some();
-            let keep = component(ui, "Body", |ui| {
+            let keep = component(ui, icon::ATOM, "Body", |ui| {
                 if controlled {
                     ui.label(RichText::new("Moved by its controls").color(theme::DIM));
                 } else {
@@ -147,7 +179,7 @@ impl App {
         }
 
         if let Some(controls) = &mut object.controls {
-            let keep = component(ui, "Controls", |ui| {
+            let keep = component(ui, icon::GAME_CONTROLLER, "Controls", |ui| {
                 row(ui, "View", |ui| {
                     ui.selectable_value(&mut controls.style, Style::SideView, "Side");
                     ui.selectable_value(&mut controls.style, Style::TopDown, "Top-down");
@@ -164,7 +196,7 @@ impl App {
         }
 
         if let Some(trigger) = &mut object.trigger {
-            let keep = component(ui, "Trigger", |ui| {
+            let keep = component(ui, icon::LIGHTNING, "Trigger", |ui| {
                 ui.label(RichText::new("When a controlled object touches it").small().color(theme::DIM));
                 row(ui, "Do", |ui| {
                     let name = match trigger {
@@ -191,7 +223,7 @@ impl App {
 
         if !object.sounds.is_empty() {
             let mut remove = None;
-            let keep = component(ui, "Sounds", |ui| {
+            let keep = component(ui, icon::SPEAKER_HIGH, "Sounds", |ui| {
                 for (n, sound) in object.sounds.iter_mut().enumerate() {
                     ui.push_id(n, |ui| {
                         row(ui, "File", |ui| {
@@ -224,15 +256,44 @@ impl App {
             }
         }
 
-        if object.camera && !component(ui, "Camera follow", |ui| {
+        if let Some(script) = &mut object.script {
+            let keep = component(ui, icon::FILE_CODE, "Script", |ui| {
+                row(ui, "File", |ui| choose_file(ui, "script", &mut script.file, &scripts));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(scripts.contains(&script.file), egui::Button::new("Edit")).clicked() {
+                        edit_script = Some(script.file.clone());
+                    }
+                    if ui.button("New script...").clicked() {
+                        self.new_script = Some(("script".into(), Some(i)));
+                    }
+                });
+                row(ui, "Is a player", |ui| ui.checkbox(&mut script.player, "").on_hover_text("Sets off triggers when it touches them"));
+                match self.scripts.get(&script.file).map(|file| &file.settings) {
+                    Some(Ok(settings)) => {
+                        for (name, default) in settings {
+                            script_setting(ui, script, name, default);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        ui.label(RichText::new(error).small().color(theme::ERROR));
+                    }
+                    None => {}
+                }
+            });
+            if !keep {
+                object.script = None;
+            }
+        }
+
+        if object.camera && !component(ui, icon::VIDEO_CAMERA, "Camera follow", |ui| {
             ui.label(RichText::new("The camera stays on this object").color(theme::DIM));
         }) {
             object.camera = false;
         }
 
-        ui.separator();
+        ui.add_space(6.0);
         ui.vertical_centered_justified(|ui| {
-            ui.menu_button("Add component", |ui| {
+            ui.menu_button(format!("{}  Add component", icon::PLUS), |ui| {
                 ui.set_min_width(160.0);
                 let item = |ui: &mut Ui, name: &str, has: bool| {
                     let clicked = ui.add_enabled(!has, egui::Button::new(name)).clicked();
@@ -260,6 +321,9 @@ impl App {
                 if item(ui, "Sound", false) {
                     object.sounds.push(SoundEffect { file: sounds.first().cloned().unwrap_or_default(), ..Default::default() });
                 }
+                if item(ui, "Script", object.script.is_some()) {
+                    object.script = Some(Script { file: scripts.first().cloned().unwrap_or_default(), ..Default::default() });
+                }
                 if item(ui, "Camera follow", object.camera) {
                     object.camera = true;
                 }
@@ -271,6 +335,9 @@ impl App {
                 object.width = (*width as f32 / columns as f32).max(1.0);
                 object.height = (*height as f32 / rows as f32).max(1.0);
             }
+        }
+        if let Some(file) = edit_script {
+            self.open_script(&file);
         }
         if let Some((file, volume)) = listen {
             self.audio.stop(&file);

@@ -9,3 +9,4 @@ pub mod assets;
 pub mod audio;
 pub mod scene;
 pub mod runtime;
+pub mod scripting;

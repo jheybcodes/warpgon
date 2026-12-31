@@ -27,6 +27,10 @@ impl Assets {
         Ok(image)
     }
 
+    pub fn remove(&mut self, name: &str) {
+        self.textures.remove(name);
+    }
+
     // smooth suits detailed art, not smooth keeps pixel art sharp
     pub fn set_smooth(&self, smooth: bool) {
         let filter = if smooth { FilterMode::Linear } else { FilterMode::Nearest };

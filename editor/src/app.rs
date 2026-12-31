@@ -1,18 +1,21 @@
 // The editor's state and everything it can do. The windows are drawn in the other files.
-use crate::project::{FileKind, Project, kind_of};
+use crate::drops;
+use crate::project::{self, File, FileKind, Project, file_name, kind_of};
 use crate::theme;
 use crate::viewport::{Drag, Tool};
 use egui_macroquad::egui;
 use macroquad::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use warpgon::assets::Assets;
 use warpgon::audio::Audio;
 use warpgon::camera::Camera;
 use warpgon::engine::Game;
 use warpgon::runtime::{Buttons, Event, Runtime};
-use warpgon::scene::{Body, Object, Scene, SoundEffect, Sprite};
+use warpgon::scene::{Body, Object, Scene, Script, SoundEffect, Sprite, Trigger, Value};
+use warpgon::scripting::{self, Sources};
 
 // answers from the system's file windows
 pub enum Picked {
@@ -35,6 +38,12 @@ pub enum Tab {
     Console,
 }
 
+// a script file as it was when we last looked
+pub struct ScriptFile {
+    source: String,
+    pub settings: Result<Vec<(String, Value)>, String>,
+}
+
 pub struct Playing {
     pub runtime: Runtime,
     pub paused: bool,
@@ -50,8 +59,16 @@ pub struct App {
     pub assets: Assets,
     pub audio: Audio,
     pub thumbnails: HashMap<String, (egui::TextureHandle, [usize; 2])>,
+    pub scripts: HashMap<String, ScriptFile>,
+    loaded_files: HashSet<(FileKind, String)>,
+    checked: f64, // when we last looked at the files
+    problems: Vec<String>,
     pub log: Vec<(bool, String)>, // true for errors
     pub tab: Tab,
+    pub folder: String, // the one that's open in the content browser
+    pub search: String,
+    pub chosen_file: Option<File>,
+    pub chosen_folder: Option<String>,
 
     pub tool: Tool,
     pub snap: bool,
@@ -66,6 +83,9 @@ pub struct App {
     pub asking: Option<Next>,
     pub naming: Option<(String, Option<Next>)>, // the "save as" window
     pub renaming: Option<(usize, String)>,
+    pub deleting: Option<File>, // the file we're asking about
+    pub naming_folder: Option<(String, Option<String>)>, // its name, and the folder to rename if it isn't new
+    pub new_script: Option<(String, Option<usize>)>, // its name, and the object to put it on
 
     saved: Scene,
     committed: Scene, // the last scene that undo knows about
@@ -88,8 +108,16 @@ impl App {
             assets: Assets::new(),
             audio: Audio::new(),
             thumbnails: HashMap::new(),
+            scripts: HashMap::new(),
+            loaded_files: HashSet::new(),
+            checked: 0.0,
+            problems: Vec::new(),
             log: Vec::new(),
             tab: Tab::Assets,
+            folder: String::new(),
+            search: String::new(),
+            chosen_file: None,
+            chosen_folder: None,
             tool: Tool::Move,
             snap: true,
             grid: 16.0,
@@ -102,6 +130,9 @@ impl App {
             asking: None,
             naming: None,
             renaming: None,
+            deleting: None,
+            naming_folder: None,
+            new_script: None,
             saved: Scene::default(),
             committed: Scene::default(),
             undo: Vec::new(),
@@ -113,12 +144,20 @@ impl App {
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
-        self.log.push((false, text.into()));
+        self.write(false, text.into());
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.log.push((true, text.into()));
+        self.write(true, text.into());
         self.tab = Tab::Console;
+    }
+
+    // scripts can print on every frame, so the oldest lines are dropped
+    fn write(&mut self, error: bool, text: String) {
+        self.log.push((error, text));
+        if self.log.len() > 500 {
+            self.log.remove(0);
+        }
     }
 
     // ---- projects and files ----
@@ -127,12 +166,13 @@ impl App {
         self.assets = Assets::new();
         self.audio = Audio::new();
         self.thumbnails.clear();
-        self.project.refresh();
-        for file in self.project.files.clone() {
-            if file.kind != FileKind::Scene {
-                self.load_asset(ctx, &file.name, file.kind);
-            }
-        }
+        self.scripts.clear();
+        self.loaded_files.clear();
+        self.problems.clear();
+        self.folder.clear();
+        self.chosen_file = None;
+        self.chosen_folder = None;
+        self.check_files(ctx);
         let scenes = self.project.names(FileKind::Scene);
         let first = scenes.iter().find(|name| *name == "main").or(scenes.first()).cloned();
         match first {
@@ -142,47 +182,173 @@ impl App {
         self.info(format!("Opened project \"{}\"", self.project.name()));
     }
 
-    fn load_asset(&mut self, ctx: &egui::Context, name: &str, kind: FileKind) -> bool {
-        let result = self.project.read_asset(name).map_err(|error| error.to_string()).and_then(|bytes| {
-            if kind == FileKind::Sound {
-                return self.audio.add(name, &bytes);
+    // notices files that appeared or disappeared, in the editor or in Explorer
+    pub fn check_files(&mut self, ctx: &egui::Context) {
+        self.checked = get_time();
+        self.check_scripts();
+        let files = self.project.files.clone();
+        let here: HashSet<_> = files.iter().map(|file| (file.kind, file.name.clone())).collect();
+        for (kind, name) in self.loaded_files.difference(&here) {
+            match kind {
+                FileKind::Image => {
+                    self.assets.remove(name);
+                    self.thumbnails.remove(name);
+                }
+                FileKind::Sound => self.audio.remove(name),
+                _ => {}
             }
-            let image = self.assets.add_texture(name, &bytes)?;
-            let size = [image.width as usize, image.height as usize];
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.bytes);
-            // small images are probably pixel art
-            let look = if size[0].max(size[1]) <= 64 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
-            let texture = ctx.load_texture(name, pixels, look);
-            self.thumbnails.insert(name.to_string(), (texture, size));
-            Ok(())
-        });
-        self.assets.set_smooth(self.scene.smooth);
-        if let Err(error) = &result {
-            self.error(format!("Can't load {name}: {error}"));
         }
-        result.is_ok()
+        self.loaded_files.retain(|file| here.contains(file));
+        for file in &files {
+            let key = (file.kind, file.name.clone());
+            if matches!(file.kind, FileKind::Image | FileKind::Sound) && !self.loaded_files.contains(&key) {
+                // a file that's still being copied can be read next time
+                let Ok(bytes) = self.project.read(file) else { continue };
+                self.loaded_files.insert(key);
+                self.load_asset(ctx, &file.name, file.kind, &bytes);
+            }
+        }
+
+        if !self.project.folders.contains(&self.folder) {
+            self.folder.clear();
+        }
+        let problems = self.project.problems.clone();
+        for problem in problems.iter().filter(|problem| !self.problems.contains(problem)).cloned().collect::<Vec<_>>() {
+            self.error(problem);
+        }
+        self.problems = problems;
     }
 
+    fn load_asset(&mut self, ctx: &egui::Context, name: &str, kind: FileKind, bytes: &[u8]) {
+        let result = if kind == FileKind::Sound {
+            self.audio.add(name, bytes)
+        } else {
+            self.assets.add_texture(name, bytes).map(|image| {
+                let size = [image.width as usize, image.height as usize];
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.bytes);
+                // small images are probably pixel art
+                let look = if size[0].max(size[1]) <= 64 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+                let texture = ctx.load_texture(name, pixels, look);
+                self.thumbnails.insert(name.to_string(), (texture, size));
+                self.assets.set_smooth(self.scene.smooth);
+            })
+        };
+        if let Err(error) = result {
+            self.error(format!("Can't load {name}: {error}"));
+        }
+    }
+
+    // copies files and whole folders into the folder that's open
     pub fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let into = self.folder.clone();
         for path in paths {
-            let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let Some(kind) = kind_of(&path) else {
-                self.error(format!("Can't import {shown}: use PNG, JPG or BMP images, and WAV or OGG sounds"));
-                continue;
-            };
-            if let Err(error) = readable(&path, kind) {
-                self.error(format!("Can't import {shown}: {error}"));
-                continue;
-            }
-            match self.project.import(&path) {
-                Ok(name) => {
-                    if self.load_asset(ctx, &name, kind) {
-                        self.info(format!("Imported {name}"));
-                    }
-                }
-                Err(error) => self.error(format!("Can't import {shown}: {error}")),
+            if path.is_dir() {
+                self.import_folder(&path, &into);
+            } else if let Some(kind) = kind_of(&path) {
+                self.import_file(&path, kind, &into);
+            } else {
+                self.error(format!("Can't import {}: use PNG, JPG or BMP images, WAV or OGG sounds, and RHAI scripts", file_name(&path)));
             }
         }
+        self.search.clear();
+        self.check_files(ctx);
+    }
+
+    fn import_file(&mut self, path: &Path, kind: FileKind, into: &str) {
+        let shown = file_name(path);
+        match readable(path, kind).and_then(|_| self.project.import(path, kind, into)) {
+            Ok(Some(name)) => self.info(format!("Imported {name}")),
+            Ok(None) => self.info(format!("{shown} is already in the project")),
+            Err(error) => self.error(format!("Can't import {shown}: {error}")),
+        }
+    }
+
+    // files that a game can't use are left out
+    fn import_folder(&mut self, path: &Path, into: &str) {
+        let shown = file_name(path);
+        // copying a folder into itself would never end
+        let full = |path: &Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        let (from, root) = (full(path), full(&self.project.root));
+        if from.starts_with(&root) || root.starts_with(&from) {
+            self.error(format!("Can't import {shown}: it's already part of this project"));
+            return;
+        }
+        let folder = project::join(into, &shown);
+        if let Err(error) = self.project.make_folder(&folder) {
+            self.error(format!("Can't import {shown}: {error}"));
+            return;
+        }
+        let (folders, files) = project::list(path);
+        for file in files {
+            if let Some(kind) = kind_of(&file) {
+                self.import_file(&file, kind, &folder);
+            }
+        }
+        for inside in folders {
+            self.import_folder(&inside, &folder);
+        }
+    }
+
+    // makes a folder inside the open one, or gives an old one a new name
+    pub fn name_folder(&mut self, name: &str, old: Option<String>) {
+        let result = match &old {
+            Some(old) => {
+                let new = project::join(project::split(old).0, name);
+                let result = self.project.rename_folder(old, &new);
+                // stay in the same place if we're inside it
+                let rest = self.folder.strip_prefix(old.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+                if let (Ok(()), Some(rest)) = (&result, rest) {
+                    self.folder = format!("{new}{rest}");
+                }
+                if result.is_ok() && self.chosen_folder.as_ref() == Some(old) {
+                    self.chosen_folder = Some(new);
+                }
+                result
+            }
+            None => self.project.make_folder(&project::join(&self.folder, name)),
+        };
+        if let Err(error) = result {
+            self.error(format!("Can't use the name {name}: {error}"));
+        }
+    }
+
+    pub fn delete_folder(&mut self, folder: &str) {
+        match self.project.delete_folder(folder) {
+            Ok(()) => self.info(format!("Deleted the folder {folder}")),
+            Err(error) => self.error(format!("Can't delete the folder {folder}: {error}")),
+        }
+        if !self.project.folders.contains(&self.folder) {
+            self.folder.clear();
+        }
+    }
+
+    pub fn move_file(&mut self, file: &File, folder: &str) {
+        if file.folder == folder {
+            return;
+        }
+        if let Err(error) = self.project.move_file(file, folder) {
+            self.error(format!("Can't move {}: {error}", file.name));
+        }
+    }
+
+    pub fn delete_file(&mut self, file: &File) {
+        match self.project.delete(file) {
+            Ok(()) => self.info(format!("Deleted {}", file.name)),
+            Err(error) => self.error(format!("Can't delete {}: {error}", file.name)),
+        }
+        self.checked = f64::NEG_INFINITY; // check the files on the next frame
+    }
+
+    // the objects in this scene that use a file
+    pub fn users(&self, file: &File) -> usize {
+        let name = &file.name;
+        let uses = |object: &&Object| match file.kind {
+            FileKind::Image => object.sprite.as_ref().is_some_and(|sprite| sprite.image == *name),
+            FileKind::Sound => object.sounds.iter().any(|sound| sound.file == *name),
+            FileKind::Script => object.script.as_ref().is_some_and(|script| script.file == *name),
+            FileKind::Scene => object.trigger == Some(Trigger::OpenScene(name.clone())),
+        };
+        self.scene.objects.iter().filter(uses).count()
     }
 
     // the file windows run on their own thread, so the editor keeps drawing meanwhile
@@ -201,15 +367,68 @@ impl App {
     pub fn choose_import(&mut self) {
         self.choose(|| {
             rfd::FileDialog::new()
-                .set_title("Import images and sounds")
-                .add_filter("Images and sounds", &["png", "jpg", "jpeg", "bmp", "wav", "ogg"])
+                .set_title("Import files")
+                .add_filter("Images, sounds and scripts", &["png", "jpg", "jpeg", "bmp", "wav", "ogg", "rhai"])
                 .pick_files()
                 .map(Picked::Import)
         });
     }
 
+    pub fn choose_import_folder(&mut self) {
+        self.choose(|| rfd::FileDialog::new().set_title("Import a folder").pick_folder().map(|folder| Picked::Import(vec![folder])));
+    }
+
     pub fn choose_project(&mut self) {
         self.choose(|| rfd::FileDialog::new().set_title("Open a project folder").pick_folder().map(Picked::Project));
+    }
+
+    // ---- scripts ----
+
+    // reads the scripts again, and shows mistakes in the ones that changed
+    pub fn check_scripts(&mut self) {
+        self.project.refresh();
+        let names = self.project.names(FileKind::Script);
+        self.scripts.retain(|name, _| names.contains(name));
+        for name in names {
+            // a file that's being saved right now can be read next time
+            let Some(file) = self.project.find(&name, FileKind::Script) else { continue };
+            let Ok(source) = std::fs::read_to_string(self.project.path(file)) else { continue };
+            if self.scripts.get(&name).is_some_and(|script| script.source == source) {
+                continue;
+            }
+            let settings = scripting::settings(&name, &source);
+            if let Err(error) = &settings {
+                self.error(error.clone());
+            }
+            self.scripts.insert(name, ScriptFile { source, settings });
+        }
+    }
+
+    pub fn create_script(&mut self, name: &str, object: Option<usize>) {
+        let file = format!("{name}.rhai");
+        match self.project.create_script(&file, &self.folder, include_str!("template.rhai")) {
+            Ok(()) => {
+                self.check_scripts();
+                self.info(format!("Created {file}"));
+                self.search.clear();
+                if let Some(object) = object.and_then(|i| self.scene.objects.get_mut(i)) {
+                    object.script.get_or_insert_default().file = file.clone();
+                }
+                self.open_script(&file);
+            }
+            Err(error) => self.error(format!("Can't create {file}: {error}")),
+        }
+    }
+
+    // in VS Code if it's there, otherwise in the system's text editor
+    pub fn open_script(&mut self, name: &str) {
+        let Some(file) = self.project.find(name, FileKind::Script) else { return };
+        let path = self.project.path(file);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let editors: &[&str] = if cfg!(windows) { &["code.cmd", "notepad.exe"] } else { &["code", "xdg-open", "open"] };
+        if !editors.iter().any(|editor| Command::new(editor).arg(&path).spawn().is_ok()) {
+            self.error(format!("Can't open a text editor. The script is at {}", path.display()));
+        }
     }
 
     // ---- scenes ----
@@ -253,7 +472,7 @@ impl App {
     }
 
     pub fn save_as(&mut self, name: &str, then: Option<Next>) {
-        let result = self.scene.to_json().and_then(|text| self.project.write_scene(name, &text));
+        let result = self.scene.to_json().and_then(|text| self.project.write_scene(name, &self.folder, &text));
         match result {
             Ok(()) => {
                 self.saved = self.scene.clone();
@@ -352,6 +571,8 @@ impl App {
             object.width = *width as f32;
             object.height = *height as f32;
             object.sprite = Some(Sprite { image: name.to_string(), ..Default::default() });
+        } else if self.scripts.contains_key(name) {
+            object.script = Some(Script { file: name.to_string(), ..Default::default() });
         } else {
             object.sounds.push(SoundEffect { file: name.to_string(), ..Default::default() });
         }
@@ -396,13 +617,15 @@ impl App {
     pub fn play(&mut self) {
         self.drag = None;
         self.renaming = None;
+        self.check_scripts();
         self.start(self.scene.clone());
     }
 
     fn start(&mut self, scene: Scene) {
         self.audio.stop_all();
         self.assets.set_smooth(scene.smooth);
-        let (runtime, events) = Runtime::start(&scene);
+        let sources: Sources = self.scripts.iter().map(|(name, script)| (name.clone(), script.source.clone())).collect();
+        let (runtime, events) = Runtime::start(&scene, &sources);
         self.playing = Some(Playing { runtime, paused: false });
         self.played = scene;
         self.handle(events);
@@ -415,7 +638,7 @@ impl App {
         }
     }
 
-    pub fn step(&mut self, dt: f32, buttons: Buttons) {
+    pub fn step(&mut self, dt: f32, buttons: &Buttons) {
         let Some(playing) = &mut self.playing else { return };
         if !playing.paused {
             let events = playing.runtime.update(dt, buttons);
@@ -426,6 +649,9 @@ impl App {
     fn handle(&mut self, events: Vec<Event>) {
         for event in events {
             match event {
+                Event::Print(text) => self.info(text),
+                Event::Error(text) => self.error(text),
+                Event::PlaySound(sound) if !self.audio.has(&sound.file) => self.error(format!("Can't find the sound \"{}\"", sound.file)),
                 Event::PlaySound(sound) if sound.repeat => self.audio.play_music(&sound.file, sound.volume),
                 Event::PlaySound(sound) => self.audio.play(&sound.file, sound.volume),
                 Event::Restart => return self.start(self.played.clone()),
@@ -468,6 +694,9 @@ impl App {
                 Picked::Project(folder) => self.request(Next::OpenProject(folder)),
             }
         }
+        if self.playing.is_none() && get_time() - self.checked > 1.0 {
+            self.check_files(ctx);
+        }
         self.panels(ctx);
         self.commit(ctx);
     }
@@ -478,13 +707,15 @@ fn readable(path: &Path, kind: FileKind) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     match kind {
         FileKind::Sound => Audio::new().add("test", &bytes),
-        _ => Image::from_file_with_format(&bytes, None).map(|_| ()).map_err(|_| "this image can't be read".to_string()),
+        FileKind::Scene => Scene::from_json(&String::from_utf8_lossy(&bytes)).map(|_| ()),
+        FileKind::Script => String::from_utf8(bytes).map(|_| ()).map_err(|_| "this isn't a text file".to_string()),
+        FileKind::Image => Image::from_file_with_format(&bytes, None).map(|_| ()).map_err(|_| "this image can't be read".to_string()),
     }
 }
 
 impl Game for App {
     fn update(&mut self, dt: f32) {
-        let dropped: Vec<PathBuf> = get_dropped_files().into_iter().filter_map(|file| file.path).collect();
+        let dropped = drops::take();
         if is_quit_requested() && self.asking.is_none() {
             self.request(Next::Quit);
         }
@@ -494,7 +725,7 @@ impl Game for App {
             }
             self.frame(ctx);
         });
-        self.step(dt, Buttons::read());
+        self.step(dt, &Buttons::read());
     }
 
     fn draw(&self) {
@@ -506,6 +737,6 @@ impl Game for App {
     }
 
     fn background(&self) -> Color {
-        Color::from_rgba(27, 28, 31, 255)
+        Color::from_rgba(18, 20, 28, 255)
     }
 }
